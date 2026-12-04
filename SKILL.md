@@ -18,9 +18,9 @@ description: 自动准备环境、按官方指南安装抖音 CLI、引导本人
 ### A. 自动准备环境和 CLI
 1. 检查宿主是否能在用户设备运行命令、联网并写本地文件。仅云端运行时，不能声称已安装到用户电脑；无法进行私密本地处理时先说明并提供离线导入选择。
 2. 自动检查操作系统、架构、Python 3.9+（Windows 优先 `py -3`）、已有官方 CLI。若缺少 Python，先按当前系统的可信官方安装途径或已配置的系统包管理器处理，遵守安装审批；不要使用不明下载站、擅自提权或改变安全策略。只安装实际所需依赖。
-3. 官方 CLI 为 `douyin-open-cli`（官方安装指南：`https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md`）。**安装与登录由 `scripts/collect.py` 确定性执行，不要现场猜命令**：
+3. 官方 CLI 为 `douyin-open-cli`（官方安装指南：`https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md`）。**安装、登录与采集由 `scripts/collect.py` 确定性执行，不要现场猜命令**（已实测 v1.0.1 联调通过）：
    - 检测：`python3 scripts/collect.py --skip-install` 仅探测环境（或用 `scripts/setup.py`）。
-   - 安装+登录+采集：`python3 scripts/collect.py --raw-dir <私有临时目录> --out <规范化JSON路径> --year <年份> --tz Asia/Shanghai`。脚本会：检测/安装 CLI → `auth login --begin` 展示二维码 → `--complete` 完成登录 → 按子命令读取数据并转存 raw 目录。
+   - 安装+登录+采集：`python3 scripts/collect.py --raw-dir <私有临时目录> --out <规范化JSON路径> --year <年份> --tz Asia/Shanghai`。脚本会：检测/安装 CLI → `auth login --begin` 展示二维码 → `--complete` 完成登录 → 按子命令分页读取数据并转存 raw 目录 → 转成规范化 JSON（`to_normalized()`）。
    - 需要安装审批时由 Agent 发起一项明确审批，用户允许后自行执行；拒绝就停止安装并转导入模式。禁止用第三方同名 CLI、抖音云 CLI 或小程序 CLI 替代。
 4. 安装后脚本会自动做版本自检（`--version`）。仅安装成功且可正常调用后才进入下一步；不能仅以文件存在为成功。已有正确版本时跳过安装。
 5. 如官方安装指南或 CLI 不可达，停止猜测；明确告知用户“官方安装资料暂时无法访问”，提供一键重试或从本人数据导入的选择。不要编造 npm 包名、可执行文件名、登录或数据命令。
@@ -28,7 +28,10 @@ description: 自动准备环境、按官方指南安装抖音 CLI、引导本人
 ### B. 自动登录和采集
 1. 登录由 `collect.py` 编排：`douyin-open-cli auth login --begin` 返回二维码（`qr_image_path`），Agent 直接展示该 PNG，只提示用户“请在抖音官方页面完成授权”，不要让用户粘贴密码、验证码、Cookie、token 或二维码内容；随后执行 `--complete`，若仍 `pending` 按 `retry_after_seconds` 等待后重试。
 2. 仅申请报告所需只读权限（浏览、点赞、收藏、评论、搜索、直播、关注）。不得调用发布、私信、评论写入、点赞、取关等命令；不绕过限流、权限、验证码。按真实分页机制逐页读取，遵守限速和 Retry-After，检测重复游标与异常响应；局部失败继续其他类别。
-3. 原始响应只写私有本地临时目录（`--raw-dir`），避免将完整私有记录带入云模型上下文；关闭 shell 回显或详细日志中可能泄露凭据的内容。**字段转换函数在 `scripts/collect.py` 的 `to_normalized()` 中，P1 实测各子命令真实返回后填实**。在此之前 `collect.py` 会把原始响应转存 raw 目录，不伪造字段；此时应明确告知用户“真实数据采集仍在联调”，并转导入模式或离线演示。
+3. 原始响应只写私有本地临时目录（`--raw-dir`），避免将完整私有记录带入云模型上下文；关闭 shell 回显或详细日志中可能泄露凭据的内容。**字段转换已在 `scripts/collect.py` 的 `to_normalized()` 固化（实测 v1.0.1）**，Agent 无需现场摸索。实测发现的关键限制（务必遵守，见 `references/official-cli.md`）：
+   - 浏览历史无「浏览时间」，仅作近期浏览列表快照，不生成带时间的 view 事件。
+   - 收藏无「收藏时间」，仅作列表快照。
+   - 搜索词为官方加密 `encrypted_query`，无法得明文，只统计搜索次数/时间，不做关键词榜。
 4. 记录每类数据的实际覆盖与缺失原因。若仅部分可用，照样生成部分报告；若无任何可用年度事件或快照，告知用户原因，提供导入选择，不把全空或模拟数据称作个人年度报告。私有临时目录原始数据在成功生成后默认清理（仅清理本次任务创建的文件）；失败时按用户隐私选择清理或保留以便重试。不得删除原始导入文件、其他用户文件或官方登录凭据。
 5. 官方不可用时，引导用户选择本人 JSON/CSV/官方档案文件。Agent 自动识别字段、本地转换、统计和生成报告；不要求用户手工写 JSON。用户无文件时，可按官方可用方式说明如何导出，不宣称一定存在导出入口。
 
