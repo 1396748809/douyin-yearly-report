@@ -51,6 +51,20 @@ Python 3.9+，仅标准库；Windows 用 `py -3`。Windows 如缺少 IANA 时区
 
 > **数据覆盖提示**：抖音官方接口只返回**近期**数据（实测点赞仅能回溯最近 1-2 天、关注约 10 天、直播约 1 个月），无法做真正的「全年」统计。报告会如实标注实际覆盖起点，并提示「近期回顾」而非「年度报告」。
 
+## 跨天累积（快照模式）
+
+上面那条接口限制绕不过去，但可以**每天存一次**，把多天真实观测到的记录合并起来，让可统计的窗口从几天逐步拉长——不补造任何时间，只累计接口真的返回过的记录：
+
+```sh
+python3 scripts/snapshot.py --collect --dir snapshots      # 每天跑一次（需已登录）
+python3 scripts/merge.py --dir snapshots --out merged.json  # 出报告前合并
+python3 scripts/finish.py --input merged.json --out ./report --year 2026
+```
+
+`merged.json` 与 `collect.py --out` 格式完全一致，报告侧无需改动。合并后各类别仍标 `partial`（快照只是把窗口拉长，不是核验过全年），浏览/收藏依旧因接口不给行为时间而只提供列表规模。已配好 cron 与 Windows 计划任务模板、去重口径和排查方法：详见 references/snapshots.md。
+
+`snapshots/` 与 `merged.json` 是私有数据（含点赞对象、评论内容、搜索词），已在 `.gitignore` 中排除，不要提交。
+
 ## 上架资料
 中文名：我的抖音年度报告（非官方）
 标识：douyin-yearly-report

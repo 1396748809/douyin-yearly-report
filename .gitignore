@@ -16,3 +16,7 @@ douyin-yearly-report-raw/
 
 # 登录凭据与配置
 douyin-open-cli/
+
+# 快照累积的私有数据（含点赞对象、评论内容、搜索词，绝不入库）
+snapshots/
+merged.json
