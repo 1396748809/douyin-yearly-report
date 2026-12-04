@@ -1,7 +1,7 @@
 ---
 name: douyin-yearly-report
 description: 自动准备环境、按官方指南安装抖音 CLI、引导本人授权并读取数据，或使用本人导出的记录，生成可离线浏览的个人年度报告与分享海报；支持浏览、点赞、收藏、评论、搜索、直播、关注统计，明确数据覆盖和隐私边界。适用于我的抖音年度报告、抖音年度回顾、刷抖音总结等请求。
-version: 2.0.0
+version: 2.0.1
 license: MIT
 author: paipiange
 homepage: https://github.com/paipiange/douyin-yearly-report
@@ -41,7 +41,7 @@ privacy: local-only
 1. 登录由 `collect.py` 编排：`douyin-open-cli auth login --begin` 返回二维码（`qr_image_path`），脚本会自动打开该 PNG 供用户扫码；只提示用户“请在抖音官方页面完成授权”，不要让用户粘贴密码、验证码、Cookie、token 或二维码内容；随后执行 `--complete`，若仍 `pending` 按 `retry_after_seconds` 等待后重试。
 2. 仅申请报告所需只读权限（浏览、点赞、收藏、评论、搜索、直播、关注）。**所有 CLI 调用必须经 `collect.py` 的 `run_cli()` 白名单校验（代码层硬拦截）**——`video create/upload`、`comment` 写、`avatar`、`auth logout` 等写操作会被 `assert_read_only()` 直接抛异常拒绝，绝不执行。Agent 不得绕过 `collect.py` 直接拼 CLI 命令。不绕过限流、权限、验证码；按真实分页机制逐页读取，遵守限速和 Retry-After，检测重复游标与异常响应；局部失败继续其他类别。
 3. 原始响应只写私有本地临时目录（`--raw-dir`），避免将完整私有记录带入云模型上下文；关闭 shell 回显或详细日志中可能泄露凭据的内容。**字段转换已在 `scripts/collect.py` 的 `to_normalized()` 固化（实测 v1.0.1）**，Agent 无需现场摸索。实测发现的关键限制（务必遵守，见 `references/official-cli.md`）：
-   - 浏览历史无「浏览时间」，仅作近期浏览列表快照（并生成「近期常看作者」榜），不生成带时间的 view 事件。
+   - 浏览历史有「浏览时间」：`history video` 返回 `ItemDateMap`（video_id → 毫秒时间戳），据此生成带时间的 view 事件（窗口约最近 30 天）；`AwemeList` 只带部分视频资料，按 id 补齐作者/文案与收藏、点赞标记，缺资料的条目仍保留时间。另生成「近期常看作者」榜。
    - 收藏无「收藏时间」，仅作列表快照（并生成「近期收藏的作者」榜）。
    - 搜索词为官方加密 `encrypted_query`，无法得明文，只统计搜索次数/时间，不做关键词榜。
 4. 记录每类数据的实际覆盖与缺失原因。若仅部分可用，照样生成部分报告；若无任何可用年度事件或快照，告知用户原因，提供导入选择，不把全空或模拟数据称作个人年度报告。私有临时目录原始数据在成功生成后默认清理（仅清理本次任务创建的文件）；失败时按用户隐私选择清理或保留以便重试。不得删除原始导入文件、其他用户文件或官方登录凭据。

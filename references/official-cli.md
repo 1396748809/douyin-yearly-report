@@ -11,7 +11,7 @@
 
 | 数据类型 | 命令 | 真实时间字段 | 能否统计年度行为 |
 |---|---|---|---|
-| 浏览历史 | `history video` | ❌ 无（仅视频 `CreateTime` 发布时间） | 否，仅作近期浏览列表快照 |
+| 浏览历史 | `history video` | `ItemDateMap`（video_id → 毫秒浏览时间） | 是（窗口约最近 30 天） |
 | 直播观看 | `history live` | `StartTime` / `LatestWatchTimeUs`（微秒） | 是 |
 | 评论历史 | `history comment --start-time --end-time` | `comments[].create_time`（秒） | 是 |
 | 搜索历史 | `history search --start-time --end-time` | `history_words[].search_time_sec`（秒） | 是（但关键词为加密 `encrypted_query`，无法得明文） |
@@ -20,10 +20,10 @@
 | 关注 | `user following` | `CreateTimeList`（秒） | 是 |
 
 ### 关键约束
-- **浏览历史无「浏览时间」**：官方接口只返回视频列表和 `Cursor` 游标，`BaseInfo.CreateTime` 是视频发布时间，**不能**当作浏览时间（skill 硬约束）。
+- **浏览历史有「浏览时间」**：`history video` 返回 `ItemDateMap`（video_id → 毫秒时间戳），即真实浏览时间，据此生成带时间的 view 事件；`AwemeList` 只带部分视频资料（作者/文案/收藏与点赞标记），按 id 补齐，补不到资料的条目仍保留时间。`BaseInfo.CreateTime` 是视频发布时间，**不能**当作浏览时间（skill 硬约束）。
 - **收藏无「收藏时间」**：`user favorites` 仅返回 `ItemIds` + `Items`（详情），无时间字段。
 - **搜索词加密**：`history search` 返回 `encrypted_query`（base64 加密），无明文，因此「常搜关键词」榜单无法生成，只统计搜索次数与时间分布。
-- **分页**：`history video/live`、`user likes/favorites/following` 用 `--min-time`/`--cursor` 时间游标；`history comment/search` 用 `--start-time`/`--end-time`（必填）。`--count` 上限约 30（默认 20 最安全）。
+- **分页**：`history video/live`、`user likes/favorites/following` 用 `--min-time`/`--cursor` 时间游标；`history comment/search` 用 `--start-time`/`--end-time`（必填）。`--count` 上限约 30（默认 20 最安全）。实测 `history video` 的 `Cursor` 不前进（连翻两页返回同一批 `ItemDateMap`），`collect.py` 以「`ItemDateMap` 键集不再增长」为停止条件，不依赖游标。
 - **登录**：`auth login --begin` 非阻塞返回二维码 → `--complete` 完成；`auth status` 返回 `logged_in`、`credential_status`、`missing_scopes`。授权 scope 含 `user.video.engagement.records`、`user.live.view.history`、`user.serach.history_words`、`user.following.list` 等，均满足报告所需。
 
 ### 采集实现

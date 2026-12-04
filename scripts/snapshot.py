@@ -30,9 +30,9 @@ sys.path.insert(0, str(HERE))
 from report import KINDS, zone  # noqa: E402  复用同一套时区降级逻辑，避免两套实现分叉
 
 # 有真实发生时间的类别（官方返回行为时间戳）
-DATED = ('like', 'comment', 'search', 'live', 'follow')
+DATED = ('view', 'like', 'comment', 'search', 'live', 'follow')
 # 只有列表快照、官方不给行为时间的类别
-LISTED = ('view', 'favorite')
+LISTED = ('favorite',)
 # data-format.md 定义的事件字段，只保留这些，避免把无关字段带进快照
 EVENT_FIELDS = ('kind', 'event_id', 'target_id', 'at', 'author', 'author_id',
                 'category', 'query', 'watch_seconds')

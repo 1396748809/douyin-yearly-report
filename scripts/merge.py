@@ -2,11 +2,12 @@
 """把 snapshots/*.json 多次快照合并成一份规范化 JSON，直接喂给 finish.py / report.py。
 
 合并口径（与 references/data-format.md 一致，宁可少算也不编造）：
-- 有真实发生时间的类别（点赞/评论/搜索/直播观看/关注）：按 event_id（无则按 类别+时间+对象）
+- 有真实发生时间的类别（浏览/点赞/评论/搜索/直播观看/关注）：按 event_id（无则按 类别+时间+对象）
   去重，保留第一次看到的那条记录与其原始时间；附 first_seen（首次出现在哪次快照）与
   snapshots_seen（被几次快照看到）。时间不同的重复行为是两次行为，不合并。
-- 只有列表快照的类别（浏览/收藏）：官方不给行为时间，**绝不补造时间**，按对象 ID 记
-  first_seen；报告里仍标「缺时」，只有列表规模进快照卡。
+- 只有列表快照的类别（收藏）：官方不给行为时间，**绝不补造时间**，按对象 ID 记
+  first_seen；报告里仍标「缺时」，只有列表规模进快照卡。浏览有 ItemDateMap 真实浏览时间，
+  按上面的时间类别正常合并。
 - coverage 逐类重算，status 一律 partial：合并数据永远不是「已核验完整全年」，
   起点取该类真实记录的最早日期（无时间的类别取首次快照日期），终点取最后一次快照日期；
   note 写明回溯到哪天、合并了几次快照。
@@ -27,9 +28,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from report import KINDS, timestamp, zone  # noqa: E402  复用同一套时间解析与时区降级
 
-DATED = ('like', 'comment', 'search', 'live', 'follow')
-LISTED = ('view', 'favorite')
-SNAP_KINDS = ('view', 'like', 'favorite', 'follow')  # report.py 会展示的列表规模
+DATED = ('view', 'like', 'comment', 'search', 'live', 'follow')
+LISTED = ('favorite',)
+SNAP_KINDS = ('like', 'favorite', 'follow')  # report.py 会展示的列表规模
 EVENT_FIELDS = ('kind', 'event_id', 'target_id', 'at', 'author', 'author_id',
                 'category', 'query', 'watch_seconds')
 NAME_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')

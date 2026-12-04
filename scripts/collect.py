@@ -64,7 +64,7 @@ KINDS = {'view': '浏览', 'like': '点赞', 'favorite': '收藏', 'comment': '�
          'search': '搜索', 'live': '直播观看', 'follow': '关注'}
 
 # 官方 CLI 真实子命令（已实测 douyin-open-cli v1.0.1）：
-#   浏览历史   -> history video      (无浏览时间，仅视频列表 + Cursor)
+#   浏览历史   -> history video      (ItemDateMap: id -> 毫秒浏览时间；AwemeList 只带部分视频资料)
 #   直播观看   -> history live       (StartTime / LatestWatchTimeUs)
 #   评论历史   -> history comment    (需 --start-time/--end-time；comments[].create_time)
 #   搜索历史   -> history search     (需 --start-time/--end-time；history_words[].search_time_sec，词为加密 encrypted_query)
@@ -73,7 +73,7 @@ KINDS = {'view': '浏览', 'like': '点赞', 'favorite': '收藏', 'comment': '�
 #   关注       -> user following     (CreateTimeList: 秒时间戳)
 # 数据采集命令（command 元组），分页用时间游标。
 COLLECT_SPECS = {
-    'view':     {'cmd': ('history', 'video'),    'time_field': None},
+    'view':     {'cmd': ('history', 'video'),    'time_field': None, 'time_map': 'ItemDateMap'},
     'live':     {'cmd': ('history', 'live'),     'time_field': 'LatestWatchTimeUs'},
     'comment':  {'cmd': ('history', 'comment'),  'time_field': 'create_time', 'needs_range': True},
     'search':   {'cmd': ('history', 'search'),   'time_field': 'search_time_sec', 'needs_range': True},
@@ -314,6 +314,8 @@ def collect_raw(cli, raw_dir: Path, year: int):
 
     result = {}
     all_pages = {}  # kind -> [page, ...] 合并后的完整页列表，供 to_normalized 使用
+    page_notes = {}  # kind -> 附着在 result[kind] 上的补充说明（partial_error / pagination）
+    seen_view_keys = set()  # 浏览 ItemDateMap 已见键，用于识别重复页
     for kind, spec in COLLECT_SPECS.items():
         cmd = list(spec['cmd'])
         f = raw_dir / f'{kind}.json'
@@ -338,6 +340,13 @@ def collect_raw(cli, raw_dir: Path, year: int):
             code, out, err, data = run_cli(cli, args, timeout=60)
             if data and data.get('ok') and data.get('data', {}).get('data'):
                 inner = data['data']['data']
+                # 浏览：实测接口回传的 Cursor 不前进，同一批 ItemDateMap 会被再发一次；键集不再增长即停
+                if kind == 'view':
+                    keys = set((inner.get('ItemDateMap') or {}).keys())
+                    if keys and keys <= seen_view_keys:
+                        page_notes.setdefault(kind, {})['pagination'] = '下一页 ItemDateMap 与本页重复（游标未前进），已停止翻页'
+                        break
+                    seen_view_keys.update(keys)
                 pages.append(inner)
                 has_more = inner.get('HasMore') or inner.get('has_more')
                 # 提取下一页游标
@@ -352,7 +361,7 @@ def collect_raw(cli, raw_dir: Path, year: int):
                 # 记录错误后停止该类别；区分业务错误 vs 进程/网络错误
                 if pages:
                     # 已有数据页，后续页失败不致命，记录后停止
-                    result.setdefault(kind, {})['partial_error'] = _err_summary(data, err)
+                    page_notes.setdefault(kind, {})['partial_error'] = _err_summary(data, err)
                     break
                 f.write_text(out, encoding='utf-8')
                 result[kind] = {'status': 'failed', 'error': _err_summary(data, err)}
@@ -362,9 +371,12 @@ def collect_raw(cli, raw_dir: Path, year: int):
             # 保存所有页原始数据（合并），供调试与后续转换
             f.write_text(json.dumps(pages, ensure_ascii=False, indent=2), encoding='utf-8')
             all_pages[kind] = pages
-            result[kind] = {'status': 'ok', 'pages': len(pages),
-                            'records': sum(_count_records(kind, p) for p in pages),
-                            'earliest_ts': _kind_earliest(kind, pages)}
+            item = {'status': 'ok', 'pages': len(pages),
+                    'records': sum(_count_records(kind, p) for p in pages),
+                    'earliest_ts': _kind_earliest(kind, pages)}
+            # partial_error / pagination 等说明必须并进来（原先直接写 result[kind] 会被这行覆盖掉）
+            item.update(page_notes.pop(kind, {}))
+            result[kind] = item
         elif kind not in result:
             result[kind] = {'status': 'empty'}
     result['_raw_dir'] = str(raw_dir)
@@ -376,7 +388,8 @@ def _count_records(kind, page):
     if not isinstance(page, dict):
         return 0
     if kind == 'view':
-        return len(page.get('AwemeList', []) or [])
+        # 浏览以 ItemDateMap 的时间条目为准（AwemeList 只回部分视频资料）
+        return len(page.get('ItemDateMap') or {})
     if kind == 'live':
         return len(page.get('RoomInfo', []) or [])
     if kind == 'comment':
@@ -411,8 +424,9 @@ def _kind_earliest(kind, pages):
         if not isinstance(p, dict):
             continue
         vals = []
-        if kind == 'like':
-            vals = list((p.get('ItemTimeMap', {}) or {}).values())
+        if kind in ('like', 'view'):
+            key = 'ItemTimeMap' if kind == 'like' else 'ItemDateMap'
+            vals = list((p.get(key, {}) or {}).values())
         elif kind == 'follow':
             vals = list(p.get('CreateTimeList', []) or [])
         elif kind == 'live':
@@ -507,7 +521,8 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path, collect_result=None)
     """把官方 CLI 真实响应转成 data-format.md 的规范化 JSON（已实测字段）。
 
     时间语义（实测 douyin-open-cli v1.0.1）：
-    - 浏览 history video：无浏览时间，仅能作为「浏览列表快照」，不生成带时间的 view 事件。
+    - 浏览 history video：ItemDateMap {video_id: 毫秒时间戳} 为真实浏览时间；AwemeList 只带
+      部分视频的作者/文案/收藏与点赞标记，按 id 补齐，缺失时事件仍保留时间。
     - 直播 history live：StartTime / LatestWatchTimeUs 为真实观看时间。
     - 评论 history comment：comments[].create_time 为真实评论时间。
     - 搜索 history search：history_words[].search_time_sec 为真实搜索时间，但关键词是加密
@@ -539,7 +554,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path, collect_result=None)
                 return iso[:10]
         return f'{year}-01-01'
 
-    # 快照型榜单（浏览/收藏无行为时间，但可做「近期常看作者/收藏作者」快照榜）
+    # 快照型榜单（收藏无行为时间，但可做「近期收藏作者」快照榜；浏览已有真实时间，不再作快照）
     snapshot_lists = {}
 
     # 直播观看
@@ -681,30 +696,56 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path, collect_result=None)
                               'start': cov_start('follow'), 'end': None,
                               'note': '基于 CreateTimeList 真实关注时间'}
 
-    # 浏览历史：无浏览时间，仅快照 + 近期常看作者榜
+    # 浏览历史：ItemDateMap {视频ID: 毫秒} 是真实浏览时间（实测 v1.0.1）；
+    # AwemeList 只回部分视频资料（实测 20 条观看仅 7 条带作者与文案），按 id 补齐，缺失时保留时间。
     view_pages = pages.get('view')
     if view_pages is not None:
-        aweme_list = _extract_items(view_pages, 'AwemeList')
+        date_map = {}
+        aweme_by_id = {}
+        for p in _iter_records(view_pages):
+            if not isinstance(p, dict):
+                continue
+            for vid, ms in (p.get('ItemDateMap', {}) or {}).items():
+                date_map[str(vid)] = ms
+            for a in p.get('AwemeList', []) or []:
+                if not isinstance(a, dict):
+                    continue
+                base = (a.get('ItemInfo', {}) or {}).get('BaseInfo', {}) or {}
+                vid = base.get('Id')
+                if vid is not None:
+                    aweme_by_id[str(vid)] = a
         author_counter = {}
         author_names = {}
-        for a in aweme_list:
-            if not isinstance(a, dict):
-                continue
-            author, author_id = _author_of(a)
+        detailed = 0
+        for vid, ms in date_map.items():
+            aw = aweme_by_id.get(vid) or {}
+            info = (aw.get('ItemInfo', {}) or {}) if aw else {}
+            author, author_id = _author_of(aw) if aw else ('', '')
             if author:
+                detailed += 1
                 key = author_id or author
                 author_counter[key] = author_counter.get(key, 0) + 1
                 author_names[key] = author
-        view_snapshot = len(aweme_list)
-        snapshots['view'] = {'count': view_snapshot, 'as_of': '未知'}
+            events.append({
+                'kind': 'view',
+                'event_id': vid,
+                'target_id': vid,
+                'at': _ms_to_iso(ms, tz) if ms is not None else None,
+                'author': author,
+                'author_id': author_id,
+                'collected': bool((info.get('MarkerInfo', {}) or {}).get('IsCollected')),
+                'liked': bool((info.get('StatusInfo', {}) or {}).get('IsUserDigged')),
+            })
         if author_counter:
             snapshot_lists['view_authors'] = [
                 {'label': author_names.get(k, k), 'count': c}
                 for k, c in sorted(author_counter.items(), key=lambda x: -x[1])[:8]
             ]
-        coverage['view'] = {'status': 'partial' if aweme_list else 'unavailable',
+        coverage['view'] = {'status': 'partial' if date_map else 'unavailable',
                             'start': cov_start('view'), 'end': None,
-                            'note': '官方接口不返回浏览时间，无法统计年度浏览行为，仅作近期浏览列表快照'}
+                            'note': (f'基于 ItemDateMap 真实浏览时间（{len(date_map)} 条，'
+                                     f'其中 {detailed} 条带作者信息）'
+                                     if date_map else '接口未返回浏览时间条目')}
 
     return {
         'source': f'douyin-open-cli v1.x (raw: {raw_dir})',
