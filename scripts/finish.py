@@ -16,7 +16,12 @@ def main():
     for k in ('view','like','favorite'):
         m=s['metrics'][k]
         if m['count'] is not None: text+=f'已获取的{m["label"]}记录：{m["count"]:,} 条\n'
-    text+=f'统计区间：{s["start"]} 至 {s["end"]}。以实际获取的数据为准。\n独立非官方工具生成。\n'
+    text+=f'统计区间：{s["start"]} 至 {s["end"]}。以实际获取的数据为准。\n'
+    # 覆盖边界提示：官方接口仅返回近期数据，非完整全年
+    _covers=[m['coverage_start'] for m in s['metrics'].values() if m.get('coverage_start') and m['coverage_start']!=f'{year}-01-01']
+    if _covers:
+        text+=f'提示：抖音官方接口仅返回近期数据，最早回溯至 {min(_covers)}，非全年累计。\n'
+    text+='独立非官方工具生成。\n'
     (a.out/'share.txt').write_text(text,encoding='utf-8')
     for n in ('report.html','poster.svg','stats.json','share.txt'):
         f=a.out/n
