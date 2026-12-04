@@ -4,3 +4,15 @@ output/
 *-output/
 normalized.json
 .env
+
+# 官方安装指南/接口说明的本地缓存（不提交，避免内容漂移）
+official-guide.md
+
+# 采集阶段的私有临时数据与原始响应（真实数据绝不入库）
+*-raw/
+raw/
+douyin-yearly-report-raw/
+*.raw.json
+
+# 登录凭据与配置
+douyin-open-cli/

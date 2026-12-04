@@ -2,12 +2,40 @@
 
 非官方、开源、本地优先的 Agent Skill。用本人授权或导出的数据生成个人年度回顾，不需要额外注册，不需要 AI API Key。
 
-## 小白使用（支持本机终端与网络的 Agent）
-将 ZIP 导入支持 Agent Skills 的工具，或将解压后的整个目录放到工具指定的 skills 目录（以该工具实际文档为准）。WorkBuddy 等平台能否直接上架取决于其审核及当前上传规范，未做平台实测。
+## 一句话安装 + 一句话使用
 
-对 AI 说：**帮我生成我的 2026 抖音年度报告。**
+**安装**（在任意支持 Agent Skills 的 AI 工具里，对 AI 输入）：
 
-Agent 自动检查环境 → 获取官方安装指南 → 安装官方 CLI（遵循宿主审批）→ 检查登录并引导本人授权 → 获取只读数据并本地转换 → 生成、打开报告。用户无需自行输入命令或配置 API Key。首次使用可能需要批准安装；本人授权不可跳过。官方指南或接口不可达时，提供导入模式，不伪造成功。此自动流程由 Agent 编排，不是已经固定真实接口的独立安装器；官方真实安装与账号接入尚未联调。
+```
+安装 https://github.com/paipiange/douyin-yearly-report
+```
+
+AI 会自动把本仓库装到该工具的 skills 目录；也可手动安装：
+
+```sh
+# macOS / Linux
+bash install.sh
+
+# Windows（PowerShell）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+
+# 或手动指定目录
+bash install.sh ~/.workbuddy/skills        # WorkBuddy
+bash install.sh ~/.claude/skills           # Claude Code
+bash install.sh ~/.codex/skills            # Codex
+```
+
+**使用**（安装后，对 AI 说）：
+
+```
+生成我的抖音年度报告
+```
+
+Agent 自动：检查环境 → 安装官方 CLI（`douyin-open-cli`，遵循宿主审批）→ 扫码登录并引导本人授权 → 只读采集浏览/点赞/收藏/评论/搜索/直播/关注数据 → 本地转换 → 生成并打开报告。用户无需自行输入命令或配置 API Key。
+
+> **当前进度**：环境准备、官方 CLI 安装、扫码登录编排、报告渲染均已就绪；真实数据的「字段转换」正在与官方 CLI 实测联调中（详见 `scripts/collect.py` 的 TODO）。在此之前，可先用本人导出的文件生成报告，或运行离线演示。首次使用需批准安装；本人授权不可跳过。
+
+## 离线演示 / 导入模式
 
 也可让 AI 使用自己的导出文件生成报告，或运行离线演示：
 
