@@ -27,13 +27,31 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 def zone(s):
-    """时区解析，与 report.py 保持一致的回退逻辑。"""
+    """时区解析，带通用降级逻辑。
+
+    - 正常：用系统 IANA 时区数据（ZoneInfo）。
+    - 缺失（Windows 常见，无 tzdata）：先尝试 pip 装 tzdata；仍失败则
+      用已知时区的固定 UTC 偏移兜底（当前覆盖 UTC+8 的常见华人时区），
+      其他时区回退到 UTC，绝不崩溃。
+    """
     try:
         return ZoneInfo(s)
     except ZoneInfoNotFoundError:
-        if s in ('Asia/Shanghai', 'Asia/Singapore'):
-            return timezone(timedelta(hours=8))
-        raise
+        pass
+    # 尝试用 tzdata 包（Windows 常缺 IANA 数据）
+    try:
+        import tzdata  # noqa: F401
+        return ZoneInfo(s)
+    except Exception:
+        pass
+    # 固定偏移兜底
+    _fixed = {'Asia/Shanghai': 8, 'Asia/Singapore': 8, 'Asia/Hong_Kong': 8,
+              'Asia/Taipei': 8, 'Asia/Kuala_Lumpur': 8}
+    if s in _fixed:
+        return timezone(timedelta(hours=_fixed[s]))
+    # 最后回退 UTC，避免崩溃
+    print(f'[collect] 警告：无法解析时区 {s}，回退到 UTC。', file=sys.stderr)
+    return timezone.utc
 
 GUIDE_URL = 'https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md'
 INSTALL_URL_POSIX = 'https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/install.sh'
@@ -84,9 +102,21 @@ def which_cli():
     return None
 
 
-def run(cmd, timeout=120, check=True):
-    """执行命令并返回 (returncode, stdout, stderr)。"""
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
+def _clean_env():
+    """返回清除了代理环境变量的 env。
+
+    douyin-open-cli 直连 open.douyin.com，走系统代理反而会 Bad Gateway。
+    实测：设置 HTTP_PROXY/HTTPS_PROXY 后请求 open.douyin.com 返回 502。
+    """
+    return {k: v for k, v in os.environ.items()
+            if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
+
+
+def run(cmd, timeout=120, check=True, clean_env=True):
+    """执行命令并返回 (returncode, stdout, stderr)。clean_env=True 时清除代理。"""
+    env = _clean_env() if clean_env else None
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+                       errors='replace', timeout=timeout, env=env)
     if check and r.returncode != 0:
         raise RuntimeError(f'命令失败 {cmd!r}: {r.stderr.strip() or r.stdout.strip()}')
     return r.returncode, r.stdout, r.stderr
@@ -157,13 +187,22 @@ def assert_read_only(cli_args):
 
 
 def run_cli(cli, args, timeout=60):
-    """安全地调用 CLI：先过白名单，再执行，返回 (stdout, parsed_json_or_None)。"""
+    """安全地调用 CLI，返回 (code, out, err, data)。
+
+    统一错误语义（健壮化）：
+    - 进程错误（退出码非 0、无法解析 JSON）→ data=None，调用方看 code/err。
+    - 业务错误（退出码 0 但 JSON 里 ok=false）→ data 存在但 data['ok'] 为 false，
+      调用方必须检查 data.get('ok')，不能只看退出码。
+    抖音接口返回 {"ok":false,...} 时进程退出码通常仍是 0，故不能仅凭退出码判断成败。
+    """
     assert_read_only(args)
     code, out, err = run([cli] + list(args), timeout=timeout, check=False)
-    try:
-        data = json.loads(out) if out else None
-    except json.JSONDecodeError:
-        data = None
+    data = None
+    if out:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            data = None  # 非 JSON 输出，调用方按 code/err 处理
     return code, out, err, data
 
 
@@ -310,11 +349,13 @@ def collect_raw(cli, raw_dir: Path, year: int):
                     break
                 cursor = nxt
             else:
-                # 记录错误后停止该类别
+                # 记录错误后停止该类别；区分业务错误 vs 进程/网络错误
                 if pages:
+                    # 已有数据页，后续页失败不致命，记录后停止
+                    result.setdefault(kind, {})['partial_error'] = _err_summary(data, err)
                     break
                 f.write_text(out, encoding='utf-8')
-                result[kind] = {'status': 'failed', 'error': (err or out)[:200]}
+                result[kind] = {'status': 'failed', 'error': _err_summary(data, err)}
                 break
             page_count += 1
         if pages:
@@ -322,7 +363,8 @@ def collect_raw(cli, raw_dir: Path, year: int):
             f.write_text(json.dumps(pages, ensure_ascii=False, indent=2), encoding='utf-8')
             all_pages[kind] = pages
             result[kind] = {'status': 'ok', 'pages': len(pages),
-                            'records': sum(_count_records(kind, p) for p in pages)}
+                            'records': sum(_count_records(kind, p) for p in pages),
+                            'earliest_ts': _kind_earliest(kind, pages)}
         elif kind not in result:
             result[kind] = {'status': 'empty'}
     result['_raw_dir'] = str(raw_dir)
@@ -346,6 +388,61 @@ def _count_records(kind, page):
     if kind == 'follow':
         return len(page.get('Users', []) or [])
     return 0
+
+
+def _err_summary(data, err):
+    """从业务错误 JSON 或 stderr 提取简洁可读的错误摘要。"""
+    if isinstance(data, dict) and not data.get('ok'):
+        e = data.get('error', {}) or {}
+        code = e.get('code', 'UNKNOWN')
+        msg = e.get('message', '')
+        return f'[{code}] {msg}'[:200]
+    return (err or '').strip()[:200] or '未知错误'
+
+
+def _kind_earliest(kind, pages):
+    """返回某类数据多页中的最早时间戳（秒），无时间数据则 None。
+
+    用于如实标注「数据实际覆盖区间」——官方接口只返回近期数据，
+    并非全年，报告必须据此区分「年度」与「近期回顾」。
+    """
+    earliest = None
+    for p in pages:
+        if not isinstance(p, dict):
+            continue
+        vals = []
+        if kind == 'like':
+            vals = list((p.get('ItemTimeMap', {}) or {}).values())
+        elif kind == 'follow':
+            vals = list(p.get('CreateTimeList', []) or [])
+        elif kind == 'live':
+            for r in p.get('RoomInfo', []) or []:
+                t = r.get('LatestWatchTimeUs') or r.get('StartTime')
+                if t is not None:
+                    vals.append(t)
+        elif kind == 'comment':
+            for c in p.get('comments', []) or []:
+                if c.get('create_time') is not None:
+                    vals.append(c['create_time'])
+        elif kind == 'search':
+            for uw in p.get('user_history_words', []) or []:
+                for hw in uw.get('history_words', []) or []:
+                    if hw.get('search_time_sec') is not None:
+                        vals.append(hw['search_time_sec'])
+        for v in vals:
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+            # 归一化为秒
+            if v > 1e14:
+                v //= 1000000
+            elif v > 1e11:
+                v //= 1000
+            if 1e8 < v < 4e9:  # 合理 Unix 秒范围
+                if earliest is None or v < earliest:
+                    earliest = v
+    return earliest
 
 
 def _iter_records(pages):
@@ -406,7 +503,7 @@ def _ms_to_iso(ms, tz):
         return None
 
 
-def to_normalized(pages, year: int, tz: str, raw_dir: Path):
+def to_normalized(pages, year: int, tz: str, raw_dir: Path, collect_result=None):
     """把官方 CLI 真实响应转成 data-format.md 的规范化 JSON（已实测字段）。
 
     时间语义（实测 douyin-open-cli v1.0.1）：
@@ -418,10 +515,30 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
     - 点赞 user likes：ItemTimeMap {video_id: 毫秒时间戳} 为真实点赞时间。
     - 收藏 user favorites：无时间字段，仅列表快照。
     - 关注 user following：CreateTimeList 为真实关注时间。
+
+    【重要】官方接口只返回「近期」数据，无法翻回年初。coverage 的 start 用
+    collect_result 里的 earliest_ts（实际最早时间）而非 {year}-01-01，
+    以便报告如实区分「年度」与「近期回顾」。
     """
     events = []
     coverage = {}
     snapshots = {}
+    # 各 kind 实际最早时间（秒），用于 coverage.start 如实标注
+    earliest = {}
+    if collect_result:
+        for k, v in collect_result.items():
+            if isinstance(v, dict) and v.get('earliest_ts'):
+                earliest[k] = v['earliest_ts']
+
+    def cov_start(k):
+        """返回某类数据的真实覆盖起点（ISO 日期），无则回退年初。"""
+        ts = earliest.get(k)
+        if ts:
+            iso = _ms_to_iso(ts, tz)
+            if iso:
+                return iso[:10]
+        return f'{year}-01-01'
+
     # 快照型榜单（浏览/收藏无行为时间，但可做「近期常看作者/收藏作者」快照榜）
     snapshot_lists = {}
 
@@ -443,7 +560,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                 'author_id': r.get('OpenOwnerUserId', ''),
             })
         coverage['live'] = {'status': 'partial' if rooms else 'unavailable',
-                            'start': f'{year}-01-01', 'end': None,
+                            'start': cov_start('live'), 'end': None,
                             'note': '仅返回近期直播观看记录'}
 
     # 评论历史
@@ -462,7 +579,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                 'query': c.get('text', ''),
             })
         coverage['comment'] = {'status': 'partial' if comments else 'unavailable',
-                               'start': f'{year}-01-01', 'end': None,
+                               'start': cov_start('comment'), 'end': None,
                                'note': '评论内容仅本地私有统计，不进入分享海报'}
 
     # 搜索历史（关键词加密，只保留时间与次数，不存明文）
@@ -483,7 +600,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                 })
                 n += 1
         coverage['search'] = {'status': 'partial' if n else 'unavailable',
-                              'start': f'{year}-01-01', 'end': None,
+                              'start': cov_start('search'), 'end': None,
                               'note': '官方接口返回加密搜索词，仅统计次数与时间分布'}
 
     # 点赞
@@ -516,7 +633,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                 'author_id': author_id,
             })
         coverage['like'] = {'status': 'partial' if item_ids else 'unavailable',
-                            'start': f'{year}-01-01', 'end': None,
+                            'start': cov_start('like'), 'end': None,
                             'note': '基于 ItemTimeMap 真实点赞时间'}
 
     # 收藏（无时间，仅快照 + 收藏作者榜）
@@ -538,7 +655,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                 {'label': v, 'count': 1} for v in list(fav_authors.values())[:8]
             ]
         coverage['favorite'] = {'status': 'partial' if fav_ids else 'unavailable',
-                                'start': f'{year}-01-01', 'end': None,
+                                'start': cov_start('favorite'), 'end': None,
                                 'note': '官方接口不返回收藏时间，仅作列表快照'}
 
     # 关注
@@ -561,7 +678,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
             })
         snapshots['follow'] = {'count': len(users), 'as_of': '未知'}
         coverage['follow'] = {'status': 'partial' if users else 'unavailable',
-                              'start': f'{year}-01-01', 'end': None,
+                              'start': cov_start('follow'), 'end': None,
                               'note': '基于 CreateTimeList 真实关注时间'}
 
     # 浏览历史：无浏览时间，仅快照 + 近期常看作者榜
@@ -586,7 +703,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                 for k, c in sorted(author_counter.items(), key=lambda x: -x[1])[:8]
             ]
         coverage['view'] = {'status': 'partial' if aweme_list else 'unavailable',
-                            'start': f'{year}-01-01', 'end': None,
+                            'start': cov_start('view'), 'end': None,
                             'note': '官方接口不返回浏览时间，无法统计年度浏览行为，仅作近期浏览列表快照'}
 
     return {
@@ -627,7 +744,7 @@ def main():
     print('[collect] 采集结果:', json.dumps(result, ensure_ascii=False, indent=2))
 
     if a.out:
-        norm = to_normalized(pages, year, a.tz, raw_dir)
+        norm = to_normalized(pages, year, a.tz, raw_dir, collect_result=result)
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(norm, ensure_ascii=False, indent=2), encoding='utf-8')
         print(f'[collect] 规范化 JSON 已写入: {a.out.resolve()}')

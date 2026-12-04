@@ -1,6 +1,18 @@
 ---
 name: douyin-yearly-report
 description: 自动准备环境、按官方指南安装抖音 CLI、引导本人授权并读取数据，或使用本人导出的记录，生成可离线浏览的个人年度报告与分享海报；支持浏览、点赞、收藏、评论、搜索、直播、关注统计，明确数据覆盖和隐私边界。适用于我的抖音年度报告、抖音年度回顾、刷抖音总结等请求。
+version: 2.0.0
+license: MIT
+author: paipiange
+homepage: https://github.com/paipiange/douyin-yearly-report
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Edit
+  - Glob
+  - Grep
+privacy: local-only
 ---
 # 我的抖音年度报告 V2.0 · 小白一键版
 

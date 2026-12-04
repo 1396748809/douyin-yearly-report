@@ -43,11 +43,13 @@ Agent 自动：检查环境 → 安装官方 CLI（`douyin-open-cli`，遵循宿
 python3 scripts/finish.py --input examples/demo.json --year 2026 --out ./demo-output --demo
 ```
 
-Python 3.9+，仅标准库；Windows 用 `py -3`。Windows 如缺少 IANA 时区数据，内置 Asia/Shanghai / Asia/Singapore 固定 UTC+8 回退；其他时区需要系统时区数据或 `tzdata`。
+Python 3.9+，仅标准库；Windows 用 `py -3`。Windows 如缺少 IANA 时区数据，会尝试 `tzdata`，仍失败则回退已知时区固定偏移或 UTC，不会崩溃。
 
 输出 `share.txt`（分享文案）、`report.html`（离线报告）、`poster.svg`（1080×1920 分享海报）、`stats.json`（统计）。SVG 可用浏览器打开，截图保存 PNG。报告可能包含搜索词、作者信息等私有数据，不要上传；分享海报默认仅含聚合数字。真实数据不放到 GitHub。
 
-官方 CLI 只读接入由 Agent 根据当前官方文档完成；没有硬编码未经核验的接口命令。导入模式由 Agent 自动将实际字段转换为规范化 JSON，详见 references/data-format.md。
+官方 CLI 只读接入已固化在 `scripts/collect.py`（实测 douyin-open-cli v1.0.1），Agent 直接调用脚本即可，无需现场摸索。导入模式由 Agent 自动将实际字段转换为规范化 JSON，详见 references/data-format.md。
+
+> **数据覆盖提示**：抖音官方接口只返回**近期**数据（实测点赞仅能回溯最近 1-2 天、关注约 10 天、直播约 1 个月），无法做真正的「全年」统计。报告会如实标注实际覆盖起点，并提示「近期回顾」而非「年度报告」。
 
 ## 上架资料
 中文名：我的抖音年度报告（非官方）
@@ -58,4 +60,7 @@ Python 3.9+，仅标准库；Windows 用 `py -3`。Windows 如缺少 IANA 时区
 
 Examples (English): Create my 2026 Douyin yearly report; Build a yearly recap from my Douyin data export; Generate an anonymous shareable yearly recap poster.
 
-本 Skill 不隶属于抖音，也不代表任何官方产品。官方 CLI 的使用须遵循其服务条款。项目代码建议以 MIT 发布，官方 CLI 本体不包含在本项目中。
+## 作者与许可
+作者：[paipiange](https://github.com/paipiange) · 仓库：https://github.com/paipiange/douyin-yearly-report
+
+本 Skill 不隶属于抖音，也不代表任何官方产品。官方 CLI 的使用须遵循其服务条款。项目以 MIT 许可发布，官方 CLI 本体不包含在本项目中。
