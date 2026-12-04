@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-"""抖音年度报告 · 真实数据采集器（骨架版）。
+"""抖音年度报告 · 真实数据采集器。
 
 职责：
 1. 检测/安装官方 CLI `douyin-open-cli`（Windows 走 install.ps1，macOS/Linux 走 install.sh）。
-2. 编排扫码登录：auth login --begin 展示二维码 → --complete 完成。
+2. 编排扫码登录：auth login --begin 展示二维码（自动打开图片）→ --complete 完成。
 3. 读取本人数据（浏览/互动/直播/关注/搜索等），转换成 data-format.md 定义的规范化 JSON。
 
-安全约束：
-- 只读，不调用任何写操作（发布/评论/点赞/取关等）。
+安全约束（硬性，代码层强制）：
+- 只读命令白名单：仅放行 auth/history/user/self 的只读子命令，
+  拦截 video create/upload、comment 写、avatar 等一切写操作，防止误发内容。
 - 原始响应只写私有本地临时目录，不进入云模型上下文。
 - 不保存 token / 二维码 / 私信。
 
-当前状态：
-- 环境检测、CLI 安装、登录编排已实现为确定性步骤。
-- 「各子命令的真实返回字段 → 规范化 JSON」的转换函数仍为 TODO，
-  需在 P1 阶段实测 douyin-open-cli 各子命令的真实返回结构后填实。
-  在此之前，collect.py 会把原始响应转存到 --raw-dir 供人工核对，不会伪造字段。
+已实测 douyin-open-cli v1.0.1 完成真实授权联调，字段转换固化在 to_normalized()。
 """
 
 import argparse
@@ -95,6 +92,81 @@ def run(cmd, timeout=120, check=True):
     return r.returncode, r.stdout, r.stderr
 
 
+# ---- 只读命令白名单（安全红线）----
+# 只允许这些「命令路径」访问 douyin-open-cli，其余一律拦截。
+# 目的：即使 Agent 幻觉、用户误触发或未来代码改动，也绝不会执行任何写操作
+# （video create/upload、comment 写、avatar 写、auth logout 之外的破坏性动作等）。
+ALLOWED_READ_ONLY_COMMANDS = {
+    # 登录/授权（只读查询状态；login 本身是授权动作，单独放行）
+    ('auth', 'status'),
+    ('auth', 'login'),
+    # 只读数据采集
+    ('history', 'video'),
+    ('history', 'live'),
+    ('history', 'comment'),
+    ('history', 'search'),
+    ('user', 'likes'),
+    ('user', 'favorites'),
+    ('user', 'following'),
+    ('user', 'profile'),
+    ('user', 'follower-count'),
+    ('user', 'mutuals'),
+    # 版本/更新查询（只读）
+    ('self', 'update'),
+    ('--version',),
+    ('--help',),
+    ('-h',),
+    ('help',),
+}
+
+# 明确禁止的写操作路径（用于给出清晰报错，而非一刀切静默）
+BLOCKED_WRITE_COMMANDS = {
+    'video': {'create', 'upload', 'post', 'publish'},
+    'comment': {'create', 'reply', 'delete', 'post'},
+    'avatar': None,          # 整个 avatar 子树含写操作
+    'high-code-avatar': None,
+    'auth': {'logout'},      # 登出属于破坏性操作，也不在此项目范围
+}
+
+
+def assert_read_only(cli_args):
+    """校验待执行的 CLI 参数是否落在只读白名单内；违规则抛异常拦截。"""
+    toks = [str(t) for t in cli_args]
+    # 纯全局 flag（--version / --help / -h）无子命令，直接放行
+    if toks and all(t.startswith('-') for t in toks):
+        return True
+    # 定位子命令路径（遇到以 - 开头的 flag 即停）
+    path = []
+    for t in toks:
+        if t.startswith('-'):
+            break
+        path.append(t)
+    key = tuple(path)
+    if key in ALLOWED_READ_ONLY_COMMANDS:
+        return True
+    # 命中断然禁止的写操作 -> 清晰报错
+    if path:
+        top = path[0]
+        blocked = BLOCKED_WRITE_COMMANDS.get(top)
+        if blocked is None:
+            raise RuntimeError(f'[安全拦截] 禁止调用命令子树: {" ".join(path)}。本工具只读取本人数据，不执行任何写操作。')
+        sub = path[1] if len(path) > 1 else None
+        if sub is None or sub in blocked:
+            raise RuntimeError(f'[安全拦截] 禁止写操作: {" ".join(path)}。本工具绝不发布/评论/点赞/取关/登出。')
+    raise RuntimeError(f'[安全拦截] 未授权的命令: {" ".join(path)}。本工具仅允许白名单内的只读子命令。')
+
+
+def run_cli(cli, args, timeout=60):
+    """安全地调用 CLI：先过白名单，再执行，返回 (stdout, parsed_json_or_None)。"""
+    assert_read_only(args)
+    code, out, err = run([cli] + list(args), timeout=timeout, check=False)
+    try:
+        data = json.loads(out) if out else None
+    except json.JSONDecodeError:
+        data = None
+    return code, out, err, data
+
+
 def is_windows():
     return platform.system() == 'Windows'
 
@@ -150,14 +222,42 @@ def install_cli(skills_dir=None):
     return cli
 
 
+def _open_image(path: str):
+    """跨平台打开图片（二维码），让用户零摩擦扫码。"""
+    p = str(path)
+    try:
+        if is_windows():
+            os.startfile(p)  # type: ignore[attr-defined]
+        elif platform.system() == 'Darwin':
+            subprocess.Popen(['open', p])
+        else:
+            subprocess.Popen(['xdg-open', p])
+        return True
+    except Exception as e:
+        print(f'[collect] 自动打开二维码失败（可手动打开 {p}）: {e}', file=sys.stderr)
+        return False
+
+
 def login(cli):
-    """扫码登录编排：--begin 展示二维码 → 用户扫码 → --complete。"""
-    # 先尝试非阻塞 begin；某些版本可能直接进入登录
-    _, out, err = run([cli, 'auth', 'login', '--begin'], check=False)
-    print('[collect] 请在抖音官方页面完成扫码授权（二维码路径见下方输出）。')
-    print(out or err)
-    # 交由宿主 Agent 展示 qr_image_path；这里轮询 --complete
-    _, out2, _ = run([cli, 'auth', 'login', '--complete'], check=False)
+    """扫码登录编排：--begin 拿二维码并自动打开 → 用户扫码 → --complete。"""
+    code, out, err, data = run_cli(cli, ['auth', 'login', '--begin'])
+    qr_path = None
+    if isinstance(data, dict):
+        # 二维码路径可能在不同层级：data.qr_image_path / data.data.qr_image_path
+        d = data.get('data', data)
+        if isinstance(d, dict):
+            qr_path = d.get('qr_image_path') or d.get('qr_image_url') or d.get('qr_url')
+        if not qr_path:
+            qr_path = data.get('qr_image_path') or data.get('qr_image_url')
+    if qr_path and Path(qr_path).is_file():
+        _open_image(qr_path)
+        print(f'[collect] 已打开授权二维码：{qr_path}')
+    else:
+        # 某些版本直接打印 base64 或终端二维码到 stdout
+        print('[collect] 请在抖音官方页面完成扫码授权。')
+        print(out or err)
+    # 非阻塞完成：交给宿主轮询；这里尝试一次 --complete
+    code2, out2, _, _ = run_cli(cli, ['auth', 'login', '--complete'])
     return out2
 
 
@@ -174,13 +274,14 @@ def collect_raw(cli, raw_dir: Path, year: int):
     now = int(_time.time())
 
     result = {}
+    all_pages = {}  # kind -> [page, ...] 合并后的完整页列表，供 to_normalized 使用
     for kind, spec in COLLECT_SPECS.items():
         cmd = list(spec['cmd'])
         f = raw_dir / f'{kind}.json'
         pages = []
         cursor = None
         page_count = 0
-        max_pages = 50
+        max_pages = 100
         while page_count < max_pages:
             args = list(cmd)
             if spec.get('needs_range'):
@@ -195,11 +296,7 @@ def collect_raw(cli, raw_dir: Path, year: int):
                 else:
                     args += ['--min-time', str(cursor)]
             args += ['--output', 'json']
-            code, out, err = run([cli] + args, check=False, timeout=60)
-            try:
-                data = json.loads(out)
-            except json.JSONDecodeError:
-                data = None
+            code, out, err, data = run_cli(cli, args, timeout=60)
             if data and data.get('ok') and data.get('data', {}).get('data'):
                 inner = data['data']['data']
                 pages.append(inner)
@@ -207,6 +304,9 @@ def collect_raw(cli, raw_dir: Path, year: int):
                 # 提取下一页游标
                 nxt = inner.get('Cursor') or inner.get('cursor') or inner.get('next_cursor')
                 if not has_more or nxt is None:
+                    break
+                # 防止游标不前进导致死循环
+                if nxt == cursor:
                     break
                 cursor = nxt
             else:
@@ -218,26 +318,73 @@ def collect_raw(cli, raw_dir: Path, year: int):
                 break
             page_count += 1
         if pages:
-            # 保存最后一页原始数据供调试（不保存全部，避免私有数据过多落盘）
-            f.write_text(json.dumps(pages[-1], ensure_ascii=False, indent=2), encoding='utf-8')
-            result[kind] = {'status': 'ok', 'pages': len(pages)}
+            # 保存所有页原始数据（合并），供调试与后续转换
+            f.write_text(json.dumps(pages, ensure_ascii=False, indent=2), encoding='utf-8')
+            all_pages[kind] = pages
+            result[kind] = {'status': 'ok', 'pages': len(pages),
+                            'records': sum(_count_records(kind, p) for p in pages)}
         elif kind not in result:
             result[kind] = {'status': 'empty'}
     result['_raw_dir'] = str(raw_dir)
-    return result, pages_by_kind(raw_dir, result)
+    return result, all_pages
 
 
-def pages_by_kind(raw_dir: Path, result):
-    """从 raw_dir 重新读取各 kind 的原始数据页，供 to_normalized 使用。"""
-    pages = {}
-    for kind in COLLECT_SPECS:
-        f = raw_dir / f'{kind}.json'
-        if f.is_file():
-            try:
-                pages[kind] = json.loads(f.read_text(encoding='utf-8'))
-            except json.JSONDecodeError:
-                pages[kind] = None
-    return pages
+def _count_records(kind, page):
+    """统计单页内的记录数（用于覆盖报告）。"""
+    if not isinstance(page, dict):
+        return 0
+    if kind == 'view':
+        return len(page.get('AwemeList', []) or [])
+    if kind == 'live':
+        return len(page.get('RoomInfo', []) or [])
+    if kind == 'comment':
+        return len(page.get('comments', []) or [])
+    if kind == 'search':
+        return sum(len(uw.get('history_words', []) or []) for uw in (page.get('user_history_words', []) or []))
+    if kind in ('like', 'favorite'):
+        return len(page.get('ItemIds', []) or [])
+    if kind == 'follow':
+        return len(page.get('Users', []) or [])
+    return 0
+
+
+def _iter_records(pages):
+    """把 kind -> [page,...] 展平为「记录迭代器」，兼容单页 dict 或页列表。"""
+    if pages is None:
+        return
+    if isinstance(pages, dict):
+        # 单页 dict（旧格式兼容）
+        yield pages
+        return
+    for p in pages:
+        yield p
+
+
+def _extract_items(pages, list_key):
+    """从多页中提取某列表字段的所有元素（拍平）。"""
+    out = []
+    for p in _iter_records(pages):
+        if isinstance(p, dict):
+            out.extend(p.get(list_key, []) or [])
+    return out
+
+
+def _author_of(aweme):
+    """从视频/条目对象提取 (作者昵称, 作者ID)。"""
+    author = ''
+    author_id = ''
+    ru = (aweme or {}).get('RelatedUserInfo', {}) or {}
+    if ru:
+        # 取第一个作者（RelatedUserInfo 可能含多个：作者、音乐等）
+        first = next(iter(ru.values()))
+        base = (first.get('BaseInfo', {}) or {}) if isinstance(first, dict) else {}
+        author = base.get('Nickname', '')
+        author_id = base.get('OpenId', '') or base.get('UniqueId', '')
+    if not author:
+        # 收藏 Items 的作者可能直接在 BaseInfo.OpenUserId + 无昵称，跳过
+        base = (aweme or {}).get('ItemInfo', {}).get('BaseInfo', {}) or {}
+        author_id = base.get('OpenUserId', '')
+    return author, author_id
 
 
 def _ms_to_iso(ms, tz):
@@ -275,11 +422,13 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
     events = []
     coverage = {}
     snapshots = {}
+    # 快照型榜单（浏览/收藏无行为时间，但可做「近期常看作者/收藏作者」快照榜）
+    snapshot_lists = {}
 
     # 直播观看
     live_pages = pages.get('live')
     if live_pages is not None:
-        rooms = live_pages.get('RoomInfo', [])
+        rooms = _extract_items(live_pages, 'RoomInfo')
         for r in rooms:
             if not isinstance(r, dict):
                 continue
@@ -300,7 +449,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
     # 评论历史
     comment_pages = pages.get('comment')
     if comment_pages is not None:
-        comments = comment_pages.get('comments', [])
+        comments = _extract_items(comment_pages, 'comments')
         for c in comments:
             if not isinstance(c, dict):
                 continue
@@ -319,8 +468,10 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
     # 搜索历史（关键词加密，只保留时间与次数，不存明文）
     search_pages = pages.get('search')
     if search_pages is not None:
-        for uw in search_pages.get('user_history_words', []):
-            for hw in uw.get('history_words', []):
+        words = _extract_items(search_pages, 'user_history_words')
+        n = 0
+        for uw in words:
+            for hw in (uw.get('history_words', []) or []) if isinstance(uw, dict) else []:
                 if not isinstance(hw, dict):
                     continue
                 at = _ms_to_iso(hw.get('search_time_sec'), tz) if hw.get('search_time_sec') is not None else None
@@ -330,33 +481,32 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                     'at': at,
                     'query': '',  # 官方返回加密词，不留明文
                 })
-        coverage['search'] = {'status': 'partial' if search_pages.get('user_history_words') else 'unavailable',
+                n += 1
+        coverage['search'] = {'status': 'partial' if n else 'unavailable',
                               'start': f'{year}-01-01', 'end': None,
                               'note': '官方接口返回加密搜索词，仅统计次数与时间分布'}
 
     # 点赞
     like_pages = pages.get('like')
     if like_pages is not None:
-        time_map = like_pages.get('ItemTimeMap', {}) or {}
-        item_ids = like_pages.get('ItemIds', []) or []
-        # AwemeList 提供视频详情（作者/分类等）
+        time_map = {}
+        item_ids = []
         aweme_by_id = {}
-        for a in like_pages.get('AwemeList', []) or []:
-            bid = (a.get('ItemInfo', {}).get('BaseInfo', {}) or {}).get('Id')
-            if bid is not None:
-                aweme_by_id[str(bid)] = a
+        for p in _iter_records(like_pages):
+            if not isinstance(p, dict):
+                continue
+            time_map.update(p.get('ItemTimeMap', {}) or {})
+            item_ids.extend(p.get('ItemIds', []) or [])
+            for a in p.get('AwemeList', []) or []:
+                bid = (a.get('ItemInfo', {}).get('BaseInfo', {}) or {}).get('Id')
+                if bid is not None:
+                    aweme_by_id[str(bid)] = a
         for vid in item_ids:
             vid_s = str(vid)
             ms = time_map.get(vid_s) or time_map.get(vid)
             at = _ms_to_iso(ms, tz) if ms is not None else None
             aw = aweme_by_id.get(vid_s, {})
-            author = ''
-            author_id = ''
-            ru = aw.get('RelatedUserInfo', {}) or {}
-            if ru:
-                first = next(iter(ru.values()))
-                author = (first.get('BaseInfo', {}) or {}).get('Nickname', '')
-                author_id = (first.get('BaseInfo', {}) or {}).get('OpenId', '')
+            author, author_id = _author_of(aw)
             events.append({
                 'kind': 'like',
                 'event_id': vid_s,
@@ -369,11 +519,24 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                             'start': f'{year}-01-01', 'end': None,
                             'note': '基于 ItemTimeMap 真实点赞时间'}
 
-    # 收藏（无时间，仅快照）
+    # 收藏（无时间，仅快照 + 收藏作者榜）
     fav_pages = pages.get('favorite')
     if fav_pages is not None:
-        fav_ids = fav_pages.get('ItemIds', []) or []
-        snapshots['favorite'] = {'count': len(fav_ids), 'as_of': _ms_to_iso(fav_pages.get('Cursor'), tz) or '未知'}
+        fav_ids = []
+        fav_authors = {}
+        for p in _iter_records(fav_pages):
+            if not isinstance(p, dict):
+                continue
+            fav_ids.extend(p.get('ItemIds', []) or [])
+            for it in p.get('Items', []) or []:
+                author, author_id = _author_of(it)
+                if author:
+                    fav_authors[author_id or author] = author
+        snapshots['favorite'] = {'count': len(fav_ids), 'as_of': '未知'}
+        if fav_authors:
+            snapshot_lists['favorite_authors'] = [
+                {'label': v, 'count': 1} for v in list(fav_authors.values())[:8]
+            ]
         coverage['favorite'] = {'status': 'partial' if fav_ids else 'unavailable',
                                 'start': f'{year}-01-01', 'end': None,
                                 'note': '官方接口不返回收藏时间，仅作列表快照'}
@@ -381,8 +544,8 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
     # 关注
     follow_pages = pages.get('follow')
     if follow_pages is not None:
-        users = follow_pages.get('Users', []) or []
-        create_times = follow_pages.get('CreateTimeList', []) or []
+        users = _extract_items(follow_pages, 'Users')
+        create_times = _extract_items(follow_pages, 'CreateTimeList')
         for i, u in enumerate(users):
             if not isinstance(u, dict):
                 continue
@@ -396,19 +559,32 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
                 'author': base.get('Nickname', ''),
                 'author_id': base.get('OpenId', ''),
             })
-        snapshots['follow'] = {'count': len(users), 'as_of': _ms_to_iso(follow_pages.get('Cursor'), tz) or '未知'}
+        snapshots['follow'] = {'count': len(users), 'as_of': '未知'}
         coverage['follow'] = {'status': 'partial' if users else 'unavailable',
                               'start': f'{year}-01-01', 'end': None,
                               'note': '基于 CreateTimeList 真实关注时间'}
 
-    # 浏览历史：无浏览时间，只能作为快照，不生成带时间的 view 事件
+    # 浏览历史：无浏览时间，仅快照 + 近期常看作者榜
     view_pages = pages.get('view')
-    view_snapshot = None
     if view_pages is not None:
-        aweme_list = view_pages.get('AwemeList', []) or []
+        aweme_list = _extract_items(view_pages, 'AwemeList')
+        author_counter = {}
+        author_names = {}
+        for a in aweme_list:
+            if not isinstance(a, dict):
+                continue
+            author, author_id = _author_of(a)
+            if author:
+                key = author_id or author
+                author_counter[key] = author_counter.get(key, 0) + 1
+                author_names[key] = author
         view_snapshot = len(aweme_list)
-        snapshots['view'] = {'count': view_snapshot,
-                             'as_of': _ms_to_iso(view_pages.get('Cursor'), tz) or '未知'}
+        snapshots['view'] = {'count': view_snapshot, 'as_of': '未知'}
+        if author_counter:
+            snapshot_lists['view_authors'] = [
+                {'label': author_names.get(k, k), 'count': c}
+                for k, c in sorted(author_counter.items(), key=lambda x: -x[1])[:8]
+            ]
         coverage['view'] = {'status': 'partial' if aweme_list else 'unavailable',
                             'start': f'{year}-01-01', 'end': None,
                             'note': '官方接口不返回浏览时间，无法统计年度浏览行为，仅作近期浏览列表快照'}
@@ -418,6 +594,7 @@ def to_normalized(pages, year: int, tz: str, raw_dir: Path):
         'coverage': coverage,
         'events': events,
         'snapshots': snapshots,
+        'snapshot_lists': snapshot_lists,
     }
 
 
